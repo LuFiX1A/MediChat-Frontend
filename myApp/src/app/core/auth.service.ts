@@ -5,18 +5,6 @@ import { environment } from '../../environments/environment';
 import { SessionUser, UserRole } from './models';
 import { initials } from './format';
 
-interface ApiUser {
-  id: string;
-  name: string;
-  email: string;
-  role: UserRole;
-  specialty?: string | null;
-}
-
-interface ExistsResponse {
-  exists: boolean;
-}
-
 export interface RegisteredAccountView {
   name: string;
   email: string;
@@ -24,7 +12,9 @@ export interface RegisteredAccountView {
   color: string;
 }
 
+const API_BASE = 'http://127.0.0.1:8000/api';
 const SESSION_STORAGE_KEY = 'ht_session';
+const TOKEN_STORAGE_KEY = 'ht_token';
 
 @Injectable({ providedIn: 'root' })
 export class AuthService {
@@ -40,51 +30,99 @@ export class AuthService {
     }
   }
 
+  getToken(): string | null {
+    try {
+      return localStorage.getItem(TOKEN_STORAGE_KEY);
+    } catch {
+      return null;
+    }
+  }
+
   isAuthenticated(): boolean {
     return this.current() !== null;
   }
 
-  /** Valida credenciales contra users de Supabase a través de POST /login. */
-  login(email: string, password: string): Observable<SessionUser | null> {
-    return this.http.post<ApiUser>(`${this.apiUrl}/login`, { email, password }).pipe(
-      map((user) => this.toSession(user)),
-      tap((session) => localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session))),
-      catchError(() => of(null)),
-    );
+  async login(email: string, password: string): Promise<SessionUser | null> {
+    const normalized = email.trim().toLowerCase();
+    try {
+      const response = await fetch(`${API_BASE}/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: normalized, password }),
+      });
+
+      if (!response.ok) {
+        return null;
+      }
+
+      const data = await response.json();
+      const session: SessionUser = {
+        id: data.user.id,
+        name: data.user.name,
+        email: data.user.email,
+        role: data.user.role as UserRole,
+        initials: data.user.initials || initials(data.user.name),
+        patientId: data.user.patientId || undefined,
+      };
+
+      localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
+      if (data.access_token) {
+        localStorage.setItem(TOKEN_STORAGE_KEY, data.access_token);
+      }
+      return session;
+    } catch (error) {
+      console.error('Error conectando con /api/auth/login:', error);
+      return null;
+    }
   }
 
-  /** Consulta al backend si el correo ya está registrado en Supabase. */
-  isEmailTaken(email: string): Observable<boolean> {
-    return this.http
-      .get<ExistsResponse>(`${this.apiUrl}/users/exists`, {
-        params: { email: email.trim().toLowerCase() },
-      })
-      .pipe(
-        map((response) => response.exists),
-        catchError(() => of(false)),
-      );
-  }
-
-  /** Crea la cuenta en users de Supabase mediante POST /register. */
-  register(
+  async register(
     name: string,
     email: string,
     password: string,
-    role: UserRole,
-  ): Observable<SessionUser | null> {
+    extras: {
+      document?: string;
+      age?: number;
+      sex?: string;
+      phone?: string;
+      insurance?: string;
+    } = {},
+  ): Promise<SessionUser | null> {
     const normalized = email.trim().toLowerCase();
-    return this.http
-      .post<ApiUser>(`${this.apiUrl}/register`, {
-        name: name.trim(),
-        email: normalized,
-        password,
-        role,
-        color: this.colorFor(normalized),
-      })
-      .pipe(
-        map((user) => this.toSession(user)),
-        catchError(() => of(null)),
-      );
+    try {
+      const response = await fetch(`${API_BASE}/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: name.trim(),
+          email: normalized,
+          password,
+          role: 'Paciente',
+          document: extras.document || null,
+          age: extras.age ?? 28,
+          sex: extras.sex || 'Femenino',
+          phone: extras.phone || '+52 449 000 0000',
+          insurance: extras.insurance || 'IMSS Bienestar',
+        }),
+      });
+
+      if (!response.ok) {
+        return null;
+      }
+
+      const data = await response.json();
+      return {
+        id: data.id,
+        name: data.name,
+        email: data.email,
+        role: 'Paciente',
+        initials: data.initials || initials(data.name),
+        patientId: data.patientId || undefined,
+      };
+    } catch (error) {
+      console.error('Error conectando con /api/auth/register:', error);
+      return null;
+    }
   }
 
   /** Las cuentas ya viven en Supabase; se conserva por compatibilidad con DataService. */
@@ -94,23 +132,6 @@ export class AuthService {
 
   logout(): void {
     localStorage.removeItem(SESSION_STORAGE_KEY);
-  }
-
-  private toSession(user: ApiUser): SessionUser {
-    return {
-      name: user.name,
-      email: user.email,
-      role: user.role,
-      initials: initials(user.name),
-    };
-  }
-
-  private colorFor(seed: string): string {
-    const palette = ['#2f9cc9', '#5b8def', '#8b5cf6', '#10b981', '#f59e0b', '#ec4899', '#06b6d4'];
-    let hash = 0;
-    for (let index = 0; index < seed.length; index += 1) {
-      hash = (hash * 31 + seed.charCodeAt(index)) % palette.length;
-    }
-    return palette[hash];
+    localStorage.removeItem(TOKEN_STORAGE_KEY);
   }
 }

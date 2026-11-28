@@ -15,6 +15,7 @@ import {
   RiskLevel,
   Sex,
   SystemUser,
+  TriageNote,
   UserRole,
   UserStatus,
   VitalSigns,
@@ -23,6 +24,7 @@ import { HONEYTOKEN_ID, HONEYTOKEN_PATIENT, isoDate } from './mock-data';
 import { todayISO } from './format';
 import { AuthService } from './auth.service';
 
+const API_BASE = 'http://127.0.0.1:8000/api';
 const HONEYPOT_STORAGE_KEY = 'ht_honeypot_events';
 
 interface PgPatient {
@@ -209,51 +211,110 @@ export class DataService {
 
   readonly honeytokenId = HONEYTOKEN_ID;
   readonly honeytoken: Patient = JSON.parse(JSON.stringify(HONEYTOKEN_PATIENT)) as Patient;
-  honeypotLog: HoneypotEvent[] = this.loadHoneypotLog();
+  honeypotLog: HoneypotEvent[] = [];
 
   private sequence = 100;
 
   constructor(private auth: AuthService) {
-    this.loadFromApi();
+    void this.syncAllFromCloud();
   }
 
-  private loadFromApi(): void {
-    this.http.get<PgPatient[]>(`${this.apiUrl}/patients`).subscribe((rows) => {
-      if (rows.length === 0) {
-        this.patients = [];
-        return;
+  private authHeaders(): Record<string, string> {
+    const token = this.auth.getToken();
+    return token
+      ? { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }
+      : { 'Content-Type': 'application/json' };
+  }
+
+  async syncAllFromCloud(): Promise<void> {
+    await Promise.all([
+      this.fetchPatients(),
+      this.fetchAppointments(),
+      this.fetchUsers(),
+      this.fetchAuditLogs(),
+      this.fetchHoneypotEvents(),
+    ]);
+  }
+
+  async fetchPatients(): Promise<void> {
+    try {
+      const res = await fetch(`${API_BASE}/patients`, { headers: this.authHeaders() });
+      if (res.ok) {
+        const list = (await res.json()) as Patient[];
+        if (Array.isArray(list) && list.length > 0) {
+          this.patients = list.filter((p) => p.id !== this.honeytokenId && !(p as any).isHoneytoken);
+        }
       }
-      forkJoin(
-        rows.map((row) =>
-          forkJoin({
-            vitals: this.http
-              .get<VitalRow[]>(`${this.apiUrl}/patients/${row.id}/vitals`)
-              .pipe(catchError(() => of([]))),
-            record: this.http
-              .get<MedicalRecordDoc>(`${this.apiUrl}/medical-records/${row.id}`)
-              .pipe(catchError(() => of(null))),
-          }).pipe(map(({ vitals, record }) => mapPatient(row, vitals[0], record))),
-        ),
-      ).subscribe((lista) => (this.patients = lista));
-    });
+    } catch (e) {
+      console.warn('Usando respaldo local de pacientes:', e);
+    }
+  }
 
-    this.http
-      .get<PgAppointment[]>(`${this.apiUrl}/appointments`)
-      .subscribe((rows) => (this.appointments = rows.map(mapAppointment)));
+  async fetchAppointments(): Promise<void> {
+    try {
+      const res = await fetch(`${API_BASE}/appointments`, { headers: this.authHeaders() });
+      if (res.ok) {
+        const list = (await res.json()) as Appointment[];
+        if (Array.isArray(list)) {
+          this.appointments = list;
+        }
+      }
+    } catch (e) {
+      console.warn('Usando respaldo local de citas:', e);
+    }
+  }
 
-    this.http
-      .get<ApiUserRow[]>(`${this.apiUrl}/users`)
-      .subscribe((rows) => (this.users = rows.map(mapUser)));
+  async fetchUsers(): Promise<void> {
+    try {
+      const res = await fetch(`${API_BASE}/users`, { headers: this.authHeaders() });
+      if (res.ok) {
+        const list = (await res.json()) as SystemUser[];
+        if (Array.isArray(list) && list.length > 0) {
+          this.users = list;
+        }
+      }
+    } catch (e) {
+      console.warn('Usando respaldo local de usuarios:', e);
+    }
+  }
 
-    this.http
-      .get<AuditRow[]>(`${this.apiUrl}/audit-logs`)
-      .subscribe((rows) => (this.auditLog = rows.map(mapAudit)));
+  async fetchAuditLogs(): Promise<void> {
+    try {
+      const res = await fetch(`${API_BASE}/security/audit`, { headers: this.authHeaders() });
+      if (res.ok) {
+        const list = (await res.json()) as AuditEntry[];
+        if (Array.isArray(list) && list.length > 0) {
+          this.auditLog = list;
+        }
+      }
+    } catch (e) {
+      console.warn('Usando respaldo local de auditoría:', e);
+    }
+  }
 
-    this.refreshHoneypot();
+  async fetchHoneypotEvents(): Promise<void> {
+    try {
+      const res = await fetch(`${API_BASE}/security/honeypot`, { headers: this.authHeaders() });
+      if (res.ok) {
+        const list = (await res.json()) as HoneypotEvent[];
+        if (Array.isArray(list)) {
+          this.honeypotLog = list;
+        }
+      }
+    } catch (e) {
+      console.warn('Usando respaldo local de honeypot:', e);
+    }
+  }
+
+  get activeDoctors(): SystemUser[] {
+    return this.users.filter((u) => u.role === 'Médico' && u.status === 'Activo');
   }
 
   getPatient(id: string): Patient | undefined {
     if (id === this.honeytokenId) {
+      void fetch(`${API_BASE}/patients/${this.honeytokenId}`, { headers: this.authHeaders() }).then(() =>
+        this.fetchHoneypotEvents(),
+      );
       return this.honeytoken;
     }
     return this.patients.find((patient) => patient.id === id);
@@ -268,45 +329,61 @@ export class DataService {
   }
 
   addPatient(patient: Patient): Patient {
+    const tempId = patient.id || this.nextId('p');
     const created: Patient = {
       ...patient,
-      id: patient.id || this.nextId('p'),
+      id: tempId,
       lastVisit: patient.lastVisit || todayISO(),
       consultations: patient.consultations ?? [],
     };
     this.patients = [created, ...this.patients];
 
-    this.http
-      .post(`${this.apiUrl}/patients`, {
-        id: created.id,
-        name: created.name,
-        age: created.age,
-        sex: created.sex,
-        document: created.document,
-        birth_date: created.birthDate || todayISO(),
-        blood_type: created.bloodType,
-        phone: created.phone,
-        email: created.email,
-        address: created.address,
-        insurance: created.insurance,
-        last_visit: created.lastVisit,
-        status: created.status,
-        risk: created.risk,
-        color: created.color,
-        allergies: created.allergies,
-        conditions: created.conditions,
-        medications: created.medications,
-        vitals: {
-          pressure: created.vitals.pressure,
-          heart_rate: created.vitals.heartRate,
-          temperature: created.vitals.temperature,
-          weight: created.vitals.weight,
-          height: created.vitals.height,
-        },
-      })
-      .subscribe();
+    void fetch(`${API_BASE}/patients`, {
+      method: 'POST',
+      headers: this.authHeaders(),
+      body: JSON.stringify(created),
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((saved) => {
+        if (saved?.id) {
+          created.id = saved.id;
+        }
+        void this.fetchAuditLogs();
+      });
 
     return created;
+  }
+
+  async saveTriageNote(
+    patientId: string,
+    payload: {
+      summary: string;
+      recommended_doctor?: string;
+      recommended_specialty?: string;
+      burn_grade?: number | null;
+    },
+  ): Promise<TriageNote | null> {
+    try {
+      const res = await fetch(`${API_BASE}/patients/${patientId}/triage`, {
+        method: 'POST',
+        headers: this.authHeaders(),
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        const saved = (await res.json()) as TriageNote;
+        const p = this.getPatient(patientId);
+        if (p) {
+          p.triageNotes = [saved, ...(p.triageNotes ?? [])];
+          if (saved.nlpRisk === 'Alto') {
+            p.risk = 'Alto';
+          }
+        }
+        return saved;
+      }
+    } catch (e) {
+      console.warn('No se pudo guardar nota de triaje MediChat:', e);
+    }
+    return null;
   }
 
   addConsultation(patientId: string, data: Omit<Consultation, 'id'>): Consultation | undefined {
@@ -319,7 +396,21 @@ export class DataService {
     patient.lastVisit = consultation.date;
     patient.status = consultation.status === 'Finalizada' ? patient.status : 'En seguimiento';
 
-    this.http.post(`${this.apiUrl}/consultations/${patientId}`, consultation).subscribe();
+    void fetch(`${API_BASE}/patients/${patientId}/consultations`, {
+      method: 'POST',
+      headers: this.authHeaders(),
+      body: JSON.stringify(data),
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((savedDoc) => {
+        if (savedDoc) {
+          consultation.id = savedDoc.id;
+          consultation.risk = savedDoc.risk;
+          patient.risk = savedDoc.risk;
+        }
+        void this.fetchAuditLogs();
+      });
+
     return consultation;
   }
 
@@ -343,24 +434,45 @@ export class DataService {
     const appointment: Appointment = { ...data, id: this.nextId('a') };
     this.appointments = [...this.appointments, appointment];
 
-    this.http
-      .post(`${this.apiUrl}/appointments`, {
-        id: appointment.id,
-        patient_id: appointment.patientId,
-        patient_name: appointment.patientName,
-        doctor_id: null,
-        doctor: appointment.doctor,
-        specialty: appointment.specialty,
-        date: appointment.date,
-        time: appointment.time,
-        duration: appointment.duration,
-        reason: appointment.reason,
-        status: appointment.status,
-        priority_score: 1,
-      })
-      .subscribe();
+    void fetch(`${API_BASE}/appointments`, {
+      method: 'POST',
+      headers: this.authHeaders(),
+      body: JSON.stringify(data),
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((saved) => {
+        if (saved?.id) {
+          appointment.id = saved.id;
+        }
+        void this.fetchAuditLogs();
+      });
 
     return appointment;
+  }
+
+  async optimizeAppointment(params: {
+    patient_id: string;
+    patient_name: string;
+    risk: string;
+    specialty: string;
+    duration?: number;
+    preferred_date?: string;
+    reason?: string;
+  }): Promise<any> {
+    const res = await fetch(`${API_BASE}/appointments/optimize-live`, {
+      method: 'POST',
+      headers: this.authHeaders(),
+      body: JSON.stringify(params),
+    });
+    if (!res.ok) {
+      throw new Error('Error ejecutando optimización heurística de citas');
+    }
+    return res.json();
+  }
+
+  async getNlpMetrics(): Promise<any> {
+    const res = await fetch(`${API_BASE}/nlp/metrics`, { headers: this.authHeaders() });
+    return res.ok ? res.json() : null;
   }
 
   updateAppointment(id: string, changes: Partial<Appointment>): Appointment | undefined {
@@ -369,24 +481,13 @@ export class DataService {
       return undefined;
     }
     Object.assign(appointment, changes);
-
-    this.http
-      .patch(`${this.apiUrl}/appointments/${id}`, {
-        id,
-        patient_id: appointment.patientId,
-        patient_name: appointment.patientName,
-        doctor_id: null,
-        doctor: appointment.doctor,
-        specialty: appointment.specialty,
-        date: appointment.date,
-        time: appointment.time,
-        duration: appointment.duration,
-        reason: appointment.reason,
-        status: appointment.status,
-        priority_score: 1,
-      })
-      .subscribe();
-
+    if (changes.status) {
+      void fetch(`${API_BASE}/appointments/${id}/status`, {
+        method: 'PATCH',
+        headers: this.authHeaders(),
+        body: JSON.stringify({ status: changes.status }),
+      });
+    }
     return appointment;
   }
 
@@ -427,17 +528,18 @@ export class DataService {
     const created: SystemUser = { ...user, id: this.nextId('u') };
     this.users = [created, ...this.users];
 
-    this.http
-      .post(`${this.apiUrl}/users`, {
-        id: created.id,
-        name: created.name,
-        email: created.email,
-        role: created.role,
-        status: created.status,
-        color: created.color,
-        password_hash: 'demo1234',
-      })
-      .subscribe();
+    void fetch(`${API_BASE}/users`, {
+      method: 'POST',
+      headers: this.authHeaders(),
+      body: JSON.stringify(user),
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((saved) => {
+        if (saved?.id) {
+          created.id = saved.id;
+        }
+        void this.fetchAuditLogs();
+      });
 
     return created;
   }
@@ -447,9 +549,14 @@ export class DataService {
     if (!user) {
       return undefined;
     }
-    user.status = user.status === 'Activo' ? 'Inactivo' : 'Activo';
+    const nextStatus: UserStatus = user.status === 'Activo' ? 'Inactivo' : 'Activo';
+    user.status = nextStatus;
 
-    this.http.patch(`${this.apiUrl}/users/${id}/status`, { status: user.status }).subscribe();
+    void fetch(`${API_BASE}/users/${id}/toggle-status`, {
+      method: 'PATCH',
+      headers: this.authHeaders(),
+    }).then(() => void this.fetchAuditLogs());
+
     return user;
   }
 
@@ -462,11 +569,12 @@ export class DataService {
   ): void {
     const now = new Date();
     const pad = (value: number): string => String(value).padStart(2, '0');
+    const currentUser = this.auth.current()?.name || user;
     const entry: AuditEntry = {
       id: this.nextId('log'),
       date: isoDate(0),
       time: `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`,
-      user,
+      user: currentUser,
       action,
       module,
       detail,
@@ -475,25 +583,13 @@ export class DataService {
     };
     this.auditLog = [entry, ...this.auditLog];
 
-    this.http
-      .post(`${this.apiUrl}/audit-logs`, {
-        id: entry.id,
-        date: entry.date,
-        time: entry.time,
-        user_name: entry.user,
-        action: entry.action,
-        module: entry.module,
-        detail: entry.detail,
-        ip: entry.ip,
-        severity: entry.severity,
-      })
-      .subscribe();
+    void fetch(`${API_BASE}/security/audit`, {
+      method: 'POST',
+      headers: this.authHeaders(),
+      body: JSON.stringify({ user: currentUser, action, module, detail, severity }),
+    });
   }
 
-  /**
-   * Registra un evento del honeypot didáctico. Se guarda en localStorage para
-   * respuesta inmediata y se envía a Supabase para que todo el equipo lo vea.
-   */
   recordHoneypot(
     type: HoneypotEventType,
     route: string,
@@ -520,43 +616,18 @@ export class DataService {
     };
 
     this.honeypotLog = [event, ...this.honeypotLog];
-    this.persistHoneypotLog();
 
-    this.http
-      .post(`${this.apiUrl}/honeypot-events`, {
-        id: event.id,
-        timestamp: event.timestamp,
-        type: event.type,
-        severity: event.severity,
-        route: event.route,
-        detail: event.detail,
-        user_name: event.user,
-        role: event.role,
-        origin: event.origin,
-        user_agent: event.userAgent,
-        attempted_user: event.attemptedUser ?? null,
-      })
-      .subscribe();
+    void fetch(`${API_BASE}/security/honeypot`, {
+      method: 'POST',
+      headers: this.authHeaders(),
+      body: JSON.stringify(event),
+    }).then(() => void this.fetchAuditLogs());
 
-    this.log(
-      'Intruso detectado en honeypot',
-      'Seguridad',
-      `${type}: ${detail}`,
-      'critical',
-      event.user,
-    );
     return event;
   }
 
   refreshHoneypot(): void {
-    this.http.get<HoneypotRow[]>(`${this.apiUrl}/honeypot-events`).subscribe((rows) => {
-      const remotos = rows.map(mapHoneypot);
-      const ids = new Set(remotos.map((event) => event.id));
-      const locales = this.loadHoneypotLog().filter((event) => !ids.has(event.id));
-      this.honeypotLog = [...remotos, ...locales].sort((a, b) =>
-        b.timestamp.localeCompare(a.timestamp),
-      );
-    });
+    void this.fetchHoneypotEvents();
   }
 
   clearHoneypotLog(): void {
@@ -564,7 +635,7 @@ export class DataService {
     try {
       localStorage.removeItem(HONEYPOT_STORAGE_KEY);
     } catch {
-      // Sin almacenamiento disponible: se limpia solo el estado en memoria.
+      // Sin almacenamiento local
     }
   }
 
@@ -572,33 +643,6 @@ export class DataService {
     return this.honeypotLog.length;
   }
 
-  private loadHoneypotLog(): HoneypotEvent[] {
-    try {
-      const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(HONEYPOT_STORAGE_KEY) : null;
-      if (!raw) {
-        return [];
-      }
-      const parsed = JSON.parse(raw) as unknown;
-      if (!Array.isArray(parsed)) {
-        return [];
-      }
-      return (parsed as HoneypotEvent[])
-        .filter((event) => event && typeof event.timestamp === 'string')
-        .sort((a, b) => b.timestamp.localeCompare(a.timestamp));
-    } catch {
-      return [];
-    }
-  }
-
-  private persistHoneypotLog(): void {
-    try {
-      localStorage.setItem(HONEYPOT_STORAGE_KEY, JSON.stringify(this.honeypotLog));
-    } catch {
-      // Si el almacenamiento está lleno o bloqueado, el evento sigue en memoria.
-    }
-  }
-
-  /** IP simulada dentro del rango de documentación (TEST-NET-3, RFC 5737). */
   private fakeOrigin(): string {
     const octet = Math.floor(Math.random() * 254) + 1;
     return `203.0.113.${octet}`;
